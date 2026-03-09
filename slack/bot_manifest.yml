@@ -1,0 +1,28 @@
+_metadata:
+  major_version: 1
+  minor_version: 1
+display_information:
+  name: IT Triage Bot
+  description: AI-powered IT support triage
+  background_color: "#2c0230"
+features:
+  bot_user:
+    display_name: IT Bot
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - chat:write
+      - channels:history
+      - groups:history
+      - links:read
+settings:
+  event_subscriptions:
+    request_url: https://YOUR_LAMBDA_FUNCTION_URL/
+    bot_events:
+      - app_mention
+      - message.channels
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
