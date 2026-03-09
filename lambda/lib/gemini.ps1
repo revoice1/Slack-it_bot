@@ -1,21 +1,30 @@
-function Invoke-Gemini([string]$GeminiBase, [string]$ApiKey, [string]$Model, [string]$Fallback, [string]$Prompt) {
-  $geminiBody = @{ contents = @(@{ parts = @(@{ text = $Prompt }) }) } | ConvertTo-Json -Depth 10
+function Invoke-Gemini {
+  param(
+    [string]$GeminiBase = "https://generativelanguage.googleapis.com/v1beta/models",
+    [string]$ApiKey = $GOOGLE_AI_STUDIO_KEY,
+    [string]$Model,
+    [string]$Fallback,
+    [string]$Prompt
+  )
+  $body = @{ contents = @(@{ parts = @(@{ text = $Prompt }) }) } | ConvertTo-Json -Depth 10
   $params = @{
     Method      = "Post"
     ContentType = "application/json"
-    Body        = $geminiBody
+    Body        = $body
   }
   try {
     $res = Invoke-RestMethod @params -Uri "$GeminiBase/$($Model):generateContent?key=$ApiKey"
     return $res.candidates[0].content.parts[0].text.Trim()
   }
   catch {
-    $err = $_.Exception.Message
-    if ($err -match "429|503") {
+    try {
+      $err = $_.Exception.Message
       Write-Host "WARN: $Model failed ($err) — falling back to $Fallback"
       $res = Invoke-RestMethod @params -Uri "$GeminiBase/$($Fallback):generateContent?key=$ApiKey"
       return $res.candidates[0].content.parts[0].text.Trim()
     }
-    throw
+    catch {
+      throw $_
+    }
   }
 }

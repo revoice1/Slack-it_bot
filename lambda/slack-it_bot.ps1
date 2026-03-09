@@ -1,9 +1,6 @@
 # slack-it_bot.ps1 - IT Triage Bot (project-based, bundled cache)
 #Requires -Modules @{ModuleName='AWS.Tools.Common';ModuleVersion='5.0.169'}
 
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-Write-Host "t=0 start"
-
 # dot-source libs
 . "./lib/slack.ps1"
 . "./lib/gemini.ps1"
@@ -12,200 +9,274 @@ Write-Host "t=0 start"
 . "./lib/prompts.ps1"
 
 # -------- ENV --------
-$SLACK_BOT_TOKEN    = $env:SLACK_BOT_TOKEN
-$SIGNING_SECRET     = $env:SLACK_SIGNING_SECRET
-$GOOGLE_KEY         = $env:GOOGLE_AI_STUDIO_KEY
-$NOTION_SECRET      = $env:NOTION_SECRET
-$NOTION_DB_ID       = $env:NOTION_DB_ID
+$SLACK_BOT_TOKEN = $env:SLACK_BOT_TOKEN
+$SIGNING_SECRET = $env:SLACK_SIGNING_SECRET
+$GOOGLE_AI_STUDIO_KEY = $env:GOOGLE_AI_STUDIO_KEY
+$NOTION_SECRET = $env:NOTION_SECRET
+$NOTION_DB_ID = $env:NOTION_DB_ID
 $ESCALATION_CHANNEL = $env:ESCALATION_CHANNEL_ID
-$HELP_CHANNEL_ID    = $env:HELP_CHANNEL_ID
+$HELP_CHANNEL_ID = $env:HELP_CHANNEL_ID
 
 # -------- MODELS --------
-$GEMINI_BASE    = "https://generativelanguage.googleapis.com/v1beta/models"
-$MODEL_FAST     = "gemini-3.1-flash-lite-preview"   # triage + vibe + SOP chooser
-$MODEL_SMART    = "gemini-3-flash-preview"           # answer synthesis
-$MODEL_FAST_FB  = "gemini-flash-lite-latest"
-$MODEL_SMART_FB = "gemini-flash-latest"
-
-# -------- LOAD BUNDLED CACHE --------
-$cachePath = "./cache/notion_cache.json"
-$CACHE     = Read-BundledCache $cachePath
-if (-not $CACHE) { Write-Host "WARN: No bundled cache found at $cachePath" }
+$MODEL_FAST = "gemini-3.1-flash-lite-preview"   # triage + vibe + SOP chooser
+$MODEL_SMART = "gemini-3.1-flash-lite-preview"         # answer synthesis
+$MODEL_FAST_FB = "gemini-3.1-flash-lite-preview"
+$MODEL_SMART_FB = "gemini-3.1-flash-lite-preview" 
 
 # -------- PARSE + VERIFY --------
-$raw  = if ($LambdaInput.isBase64Encoded) {
-    [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($LambdaInput.body))
-} else {
-    $LambdaInput.body
+$raw = if ($LambdaInput.isBase64Encoded) {
+  [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($LambdaInput.body))
+}
+else {
+  $LambdaInput.body
 }
 $body = $raw | ConvertFrom-Json
 
 if ($LambdaInput.headers."X-Slack-Retry-Num") { Write-Host "Slack retry ignored"; return @{ statusCode = 200; body = "OK" } }
 
-$timestamp = $LambdaInput.headers."X-Slack-Request-Timestamp"
-$computed  = "v0=" + ([System.Security.Cryptography.HMACSHA256]::new(
-    [System.Text.Encoding]::UTF8.GetBytes($SIGNING_SECRET)
-).ComputeHash(
-    [System.Text.Encoding]::UTF8.GetBytes("v0:$($timestamp):$raw")
-) | ForEach-Object { $_.ToString("x2") } | Join-String -Separator "")
+# Validate incoming slack message signature
+$sigParams = @{
+  SigningSecret = $SIGNING_SECRET
+  Timestamp     = $LambdaInput.headers."X-Slack-Request-Timestamp"
+  RawBody       = $raw
+  Signature     = $LambdaInput.headers."X-Slack-Signature"
+}
+$sigOk = Test-SlackSignature @sigParams
 
-if ($computed -ne $LambdaInput.headers."X-Slack-Signature") { return @{ statusCode = 401; body = "Unauthorized" } }
+# If the signature doesn't match expected, return unauthorized
+if (-not $sigOk) { return @{ statusCode = 401; body = "Unauthorized" } }
 
+# If it's a slack URL verification return with the challenge
 if ($body.type -eq "url_verification") { return @{ statusCode = 200; body = $body.challenge } }
+# If there's no event in the body just return OK
 if (-not $body.event -or $body.event.bot_id) { return @{ statusCode = 200; body = "OK" } }
+# If it's something else than expected, we just return OK
 if ($body.event.type -notin @("message", "app_mention")) { return @{ statusCode = 200; body = "OK" } }
 
-$isMention = $body.event.type -eq "app_mention"
-$isReply   = $body.event.thread_ts -and $body.event.thread_ts -ne $body.event.ts
-$text      = ($body.event.text -replace '<@[^>]+>', '').Trim()
-$channel   = $body.event.channel
-$user      = $body.event.user
-$ts        = $body.event.ts
-$threadTs  = $isReply ? $body.event.thread_ts : $ts
+# Parsed data vars
+[bool]$isMention = $body.event.type -eq "app_mention"
+[bool]$isReply = $body.event.thread_ts -and $body.event.thread_ts -ne $body.event.ts
+$text = ($body.event.text -replace '<@[^>]+>', '').Trim() # Stripped incoming message
+$channel = $body.event.channel
+$user = $body.event.user
+$ts = $body.event.ts
+$threadTs = $isReply ? $body.event.thread_ts : $ts # Get the appropriate timestamp thread or channel message
 
+# If there is no message text, return OK
 if (-not $text) { return @{ statusCode = 200; body = "OK" } }
+# If it's a channel message but not the main support channel, return OK
 if (-not $isMention -and -not ($HELP_CHANNEL_ID -and $channel -eq $HELP_CHANNEL_ID) -and -not $isReply) { return @{ statusCode = 200; body = "OK" } }
 
 Write-Host "Processing: user=$user channel=$channel reply=$isReply text=$text"
 
+# -------- LOAD BUNDLED CACHE --------
+$cachePath = "./cache/notion_cache.json"
+$CACHE = Read-BundledCache $cachePath
+if (-not $CACHE) { Write-Host "WARN: No bundled cache found at $cachePath" }
+
+
 $ackTs = $null
+# If this is a thread reply, let's vibe check
+if ($isReply) {
+  $vibeCheckParams = @{
+    Model    = $MODEL_FAST
+    Fallback = $MODEL_FAST_FB
+    Prompt   = Expand-Prompt $PROMPT_VIBE
+  }
+  $vibeCheck = (Invoke-Gemini @vibeCheckParams).ToLower()
 
-try {
+  Write-Host "Vibe check -> $vibeCheck"
 
-    # -------- STEP 6: Thread reply — frustration check --------
-    if ($isReply) {
-        $vibeCheck = (Invoke-Gemini $GEMINI_BASE $GOOGLE_KEY $MODEL_FAST $MODEL_FAST_FB (Expand-Prompt $PROMPT_VIBE)).ToLower()
-        Write-Host "Vibe check -> $vibeCheck"
+  # Respond according to vibes
+  if ($vibeCheck -eq "frustrated") {
+    # Let IT know about frustrated user
+    if ($ESCALATION_CHANNEL) {
+      $permalink = (Send-Slack -Uri "https://slack.com/api/chat.getPermalink?channel=$channel&message_ts=$threadTs").permalink
+        
+      $vibeEscalationParams = @{
+        Channel = $ESCALATION_CHANNEL
+        Text    = ":rotating_light: *Follow-up Escalation*`nUser: <@$user> replied that the bot's answer didn't help.`nThread: $permalink`nMessage: $text"
+      }
+      Send-Slack @vibeEscalationParams | Out-Null
 
-        if ($vibeCheck -eq "frustrated") {
-            if ($ESCALATION_CHANNEL) {
-                $permalink = (Send-Slack "https://slack.com/api/chat.getPermalink?channel=$channel&message_ts=$threadTs" @{} $SLACK_BOT_TOKEN).permalink
-                Send-Slack "https://slack.com/api/chat.postMessage" @{
-                    channel = $ESCALATION_CHANNEL
-                    text    = ":rotating_light: *Follow-up Escalation*`nUser: <@$user> replied that the bot's answer didn't help.`nThread: $permalink`nMessage: $text"
-                } $SLACK_BOT_TOKEN | Out-Null
-            }
-            Send-Slack "https://slack.com/api/chat.postMessage" @{
-                channel   = $channel
-                thread_ts = $threadTs
-                text      = "Sorry to hear that <@$user> — I've looped in the IT team and someone will follow up with you shortly. :bell:"
-            } $SLACK_BOT_TOKEN | Out-Null
-            return @{ statusCode = 200; body = "OK" }
-        } elseif ($vibeCheck -eq "thanks") {
-            Send-Slack "https://slack.com/api/chat.postMessage" @{
-                channel   = $channel
-                thread_ts = $threadTs
-                text      = "Happy to help!"
-            } $SLACK_BOT_TOKEN | Out-Null
-            return @{ statusCode = 200; body = "OK" }
-        } else {
-            return @{ statusCode = 200; body = "OK" }
-        }
     }
+    $vibeResponseBody = "Sorry to hear that <@$user> — I've looped in the IT team and someone will follow up with you shortly. :bell:"
 
-    # -------- ACK (non-replies) --------
-    Write-Host ("t={0}ms before ack" -f $sw.ElapsedMilliseconds)
-    $ackTs = (Send-Slack "https://slack.com/api/chat.postMessage" @{
-        channel   = $channel
-        thread_ts = $threadTs
-        text      = "On it — I'm checking our SOPs now. :mag:"
-    } $SLACK_BOT_TOKEN).ts
-    Write-Host ("t={0}ms after ack" -f $sw.ElapsedMilliseconds)
+  }
+  elseif ($vibeCheck -eq "thanks") {
+    $vibeResponseBody = "Happy to help!"
 
-    # -------- STEP 3a: Triage --------
-    $triageRaw = Invoke-Gemini $GEMINI_BASE $GOOGLE_KEY $MODEL_FAST $MODEL_FAST_FB (Expand-Prompt $PROMPT_TRIAGE)
+  }
+  else {
+    # No response for neutral, we'll wait
 
-    $category      = ($triageRaw -match "Category:\s*(.+)") ? $matches[1].Trim() : "Starfleet Operations"
-    $priority      = ($triageRaw -match "Priority:\s*(High|Medium|Low)") ? $matches[1].Trim() : "Medium"
-    $priorityEmoji = switch ($priority) {
-        "High"   { ":red_circle:" }
-        "Medium" { ":large_yellow_circle:" }
-        "Low"    { ":large_green_circle:" }
-        default  { ":white_circle:" }
+  }
+
+  if ($vibeResponseBody) {
+    $vibeResponseParams = @{
+      Channel  = $channel
+      ThreadTs = $threadTs
+      Text     = $vibeResponseBody
+    }      
+    Send-Slack @vibeResponseParams | Out-Null
+
+  }
+  # Always let slack know it's OK
+  return @{ statusCode = 200; body = "OK" }
+
+}
+
+# If it's a new message, let's reply quick to let them know we're on it
+$ackParams = @{
+  Channel  = $channel
+  ThreadTs = $threadTs
+  Text     = "On it — I'm checking our SOPs now. :mag:"
+}
+$ackTs = (Send-Slack @ackParams ).ts
+
+# Let's triage the new message, see what category we are in
+$triageCheckParams = @{
+  Model    = $MODEL_FAST
+  Fallback = $MODEL_FAST_FB
+  Prompt   = Expand-Prompt $PROMPT_TRIAGE
+}
+$triageRaw = Invoke-Gemini @triageCheckParams
+<#
+  Triage response should look like:
+  {"Category": "<category>","Priority": "<priority>"}
+  #>
+$triageParsed = $triageRaw | ConvertFrom-Json
+
+$category = $triageParsed.category ? $triageParsed.category : "Starfleet Operations"
+$priority = $triageParsed.priority ? $triageParsed.priority : "Medium"
+$priorityEmoji = switch ($priority) {
+  "High" { ":red_circle:" }
+  "Medium" { ":large_yellow_circle:" }
+  "Low" { ":large_green_circle:" }
+  default { ":white_circle:" }
+}
+Write-Host "Triage -> $category | $priority"
+
+# If the notion cache in the lambda package it out of date, notify IT to publish a new one
+$latestEdit = Get-LatestNotionEditTime -DbId $NOTION_DB_ID
+Maybe-NotifyStaleCache -LatestEdit $latestEdit -Cache $CACHE -EscalationChannel $ESCALATION_CHANNEL
+
+# Let's see which SOP is a best match
+$sopFound = $false
+$sopContent = $null
+$sopLink = $null
+
+$candidates = @()
+if ($CACHE.pages) {
+  $candidates = @($CACHE.pages | Where-Object { $_.category -eq $category })
+}
+
+if ($candidates.Count -gt 0) {
+  $candidateBlock = $candidates | Format-List | Out-String # Stringify the category cache
+
+  $choiceParams = @{
+    Model    = $MODEL_FAST
+    Fallback = $MODEL_FAST_FB
+    Prompt   = Expand-Prompt $PROMPT_CHOOSER
+  }
+  $choiceRaw = Invoke-Gemini @choiceParams
+
+  $choice = $null
+  <#
+    Choice response should look like
+    {
+      "match": "NONE" or the exact id value copied verbatim from one of the candidates below,
+      "confidence": 0-100,
+      "reason": "<one short sentence>",
+      "answer_basis": "<if match != NONE: 3-6 bullet points using • summarizing the fix. If NONE: empty string>"
     }
-    Write-Host "Triage -> $category | $priority"
+    #>
+  $choice = $choiceRaw | ConvertFrom-Json
 
-    # -------- CACHE STALENESS CHECK (cheap) --------
-    $nHeaders = Get-NotionHeaders $NOTION_SECRET
-    $latestEdit = Get-LatestNotionEditTime -Headers $nHeaders -DbId $NOTION_DB_ID
-    Maybe-NotifyStaleCache -LatestEdit $latestEdit -Cache $CACHE -EscalationChannel $ESCALATION_CHANNEL -SlackToken $SLACK_BOT_TOKEN
+  Write-Host "Chooser -> match=$($choice.match) conf=$($choice.confidence) reason=$($choice.reason)"
 
-    # -------- STEP 3b: Select best SOP from CACHE --------
-    $sopFound   = $false
-    $sopContent = $null
-    $sopLink    = $null
-
-    $candidates = @()
-    if ($CACHE -and $CACHE.pages) {
-        $candidates = @($CACHE.pages | Where-Object { $_.category -eq $category })
+  $validIds = $candidates.id
+  # If a choice has been made, there is a matching ID, the confidence is greater than 55, and the ID is valid...
+  if (
+    $choice -and 
+    $choice.match -and 
+    $choice.match -ne "NONE" -and
+    [int]$choice.confidence -ge 55 -and 
+    $validIds -contains $choice.match
+  ) {
+    # We run with the picked ID or log that bad things happened.
+    $picked = $candidates | Where-Object { $_.id -eq $choice.match } | Select-Object -First 1
+    if ($picked) {
+      $sopFound = $true
+      $sopLink = $picked.url
+      $sopContent = ($choice.answer_basis -and $choice.answer_basis.Trim()) ? $choice.answer_basis.Trim() : $picked.excerpt
     }
+  }
+  elseif ($choice -and $choice.match -ne "NONE" -and $validIds -notcontains $choice.match) {
+    Write-Host "WARN: Chooser hallucinated ID '$($choice.match)' — not in candidates, treating as no match"
+  }
+}
 
-    if ($candidates.Count -gt 0) {
-        $top = $candidates | Sort-Object last_edited_time -Descending | Select-Object -First 8
 
-        $candidateBlock = ($top | ForEach-Object {
-            "ID: $($_.id)`nTitle: $($_.title)`nURL: $($_.url)`nExcerpt: $($_.excerpt)`n---"
-        }) -join "`n"
-        $choiceRaw = Invoke-Gemini $GEMINI_BASE $GOOGLE_KEY $MODEL_FAST $MODEL_FAST_FB (Expand-Prompt $PROMPT_CHOOSER)
+Write-Host "SOP -> $($sopFound ? $sopLink : 'none found')"
 
-        $choice = $null
-        try { $choice = $choiceRaw | ConvertFrom-Json } catch {}
+# Let's get the actual response message now
+$answerParams = @{
+  Model    = $MODEL_SMART
+  Fallback = $MODEL_SMART_FB
+  Prompt   = $sopFound ? (Expand-Prompt $PROMPT_ANSWER_SOP) : (Expand-Prompt $PROMPT_ANSWER_NOSOP)
+}
+$answer = Invoke-Gemini @answerParams
 
-        if ($choice) { Write-Host "Chooser -> match=$($choice.match) conf=$($choice.confidence) reason=$($choice.reason)" }
+$header = "$priorityEmoji *$category* | Priority: *$priority*"
+$replyText = $sopFound ? "$header`n`n$answer`n`n*Source:* $sopLink" : "$header`n`n$answer"
 
-        if ($choice -and $choice.match -and $choice.match -ne "NONE" -and [int]$choice.confidence -ge 55) {
-            $picked = $top | Where-Object { $_.id -eq $choice.match } | Select-Object -First 1
-            if ($picked) {
-                $sopFound   = $true
-                $sopLink    = $picked.url
-                $sopContent = ($choice.answer_basis -and $choice.answer_basis.Trim()) ? $choice.answer_basis.Trim() : $picked.excerpt
-            }
-        }
+$answerResponseParams = @{
+  Channel  = $channel
+  Ts = $ackTs
+  Text     = $replyText
+}    
+Update-Slack @answerResponseParams | Out-Null
+
+# If no SOP let's let the escalation channel now
+if ($ESCALATION_CHANNEL -and -not $sopFound) {
+  $permalink = (Send-Slack -Uri "https://slack.com/api/chat.getPermalink?channel=$channel&message_ts=$ts").permalink
+
+  $noSOPEscalationParams = @{
+    Channel = $ESCALATION_CHANNEL
+    Text    = ":notebook: *SOP Gap Detected*`nNo documentation found for this request.`nCategory: $category`nSuggested doc to write: _'$category — $text'_`nUser: <@$user> | Thread: $permalink"
+  }
+  Send-Slack @noSOPEscalationParams | Out-Null
+    
+}
+
+return @{ statusCode = 200; body = "OK" }
+
+# If we hit an error along the way, let the user and IT know it's broken
+trap {
+  Write-Host "ERROR: $($_.Exception.Message)"
+  $errText = "Sorry <@$user>, I hit an error processing your request. Please contact IT directly."
+  try {
+    $errorUpdateParams = @{
+      Channel  = $channel
+      Ts = $ackTs
+      Text     = $errText
     }
-
-    Write-Host "SOP -> $($sopFound ? $sopLink : 'none found')"
-
-    # -------- STEP 3c: Generate final answer --------
-    $answerPrompt = $sopFound ? (Expand-Prompt $PROMPT_ANSWER_SOP) : (Expand-Prompt $PROMPT_ANSWER_NOSOP)
-
-    $answer    = Invoke-Gemini $GEMINI_BASE $GOOGLE_KEY $MODEL_SMART $MODEL_SMART_FB $answerPrompt
-    $header    = "$priorityEmoji *$category* | Priority: *$priority*"
-    $replyText = $sopFound ? "$header`n`n$answer`n`n*Source:* $sopLink" : "$header`n`n$answer"
-
-    Update-Slack $channel $ackTs $replyText $SLACK_BOT_TOKEN | Out-Null
-
-    # -------- STEP 5: Escalation when no SOP OR high priority --------
-    if ($ESCALATION_CHANNEL -and ((-not $sopFound) -or $priority -eq "High")) {
-        $permalink = (Send-Slack "https://slack.com/api/chat.getPermalink?channel=$channel&message_ts=$ts" @{} $SLACK_BOT_TOKEN).permalink
-        $sopStatus = $sopFound ? ":white_check_mark: SOP found" : ":warning: No SOP found"
-
-        Send-Slack "https://slack.com/api/chat.postMessage" @{
-            channel = $ESCALATION_CHANNEL
-            text    = ":rotating_light: *IT Escalation*`nUser: <@$user>`nCategory: $category | Priority: $priorityEmoji $priority | $sopStatus`nMessage: $text`nThread: $permalink"
-        } $SLACK_BOT_TOKEN | Out-Null
-
-        if (-not $sopFound) {
-            Send-Slack "https://slack.com/api/chat.postMessage" @{
-                channel = $ESCALATION_CHANNEL
-                text    = ":notebook: *SOP Gap Detected*`nNo documentation found for this request.`nCategory: $category`nSuggested doc to write: _'$category — $text'_`nUser: <@$user> | Thread: $permalink"
-            } $SLACK_BOT_TOKEN | Out-Null
-        }
+    if ($ackTs) { 
+      Update-Slack @errorUpdateParams | Out-Null 
     }
-
-    return @{ statusCode = 200; body = "OK" }
-
-} catch {
-    Write-Host "ERROR: $($_.Exception.Message)"
-    $errText = "Sorry <@$user>, I hit an error processing your request. Please contact IT directly."
-    try {
-        if ($ackTs) { Update-Slack $channel $ackTs $errText $SLACK_BOT_TOKEN | Out-Null }
-        else {
-            Send-Slack "https://slack.com/api/chat.postMessage" @{
-                channel   = $channel
-                thread_ts = $threadTs
-                text      = $errText
-            } $SLACK_BOT_TOKEN | Out-Null
-        }
-    } catch { Write-Host "ERROR posting error message: $($_.Exception.Message)" }
-    return @{ statusCode = 200; body = "OK" }
+    else {
+      Send-Slack @errorUpdateParams | Out-Null
+    }
+    if ($ESCALATION_CHANNEL) {
+      $permalink = (Send-Slack -Uri "https://slack.com/api/chat.getPermalink?channel=$channel&message_ts=$ts").permalink
+      $errorEscalationParams = @{
+        Channel = $ESCALATION_CHANNEL
+        Text    = ":rotating_light: *The bot is broken!* - $($_.Exception.Message) `nUser: <@$user> | Thread: $permalink"
+      }
+      Send-Slack @errorEscalationParams | Out-Null
+    }
+  }
+  catch { Write-Host "ERROR posting error message: $($_.Exception.Message)" }
+  return @{ statusCode = 200; body = "OK" }
 }

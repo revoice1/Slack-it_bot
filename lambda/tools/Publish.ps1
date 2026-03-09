@@ -8,7 +8,7 @@ foreach ($module in $RequiredModules) {
   }
 }
 
-$ProjectDir = ".\slack-it_bot\lambda"
+$ProjectDir = ".\slack-it_bot\lambda\"
 
 # Ensure env vars for cache build
 if (-not $env:NOTION_SECRET) { throw "NOTION_SECRET env var not set." }

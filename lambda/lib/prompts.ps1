@@ -20,9 +20,8 @@ Message: '$text'
 # -------- TRIAGE --------
 # Classifies the request into a category and priority level
 $PROMPT_TRIAGE = @'
-Classify this IT support request. Return ONLY two lines, exactly like this:
-Category: <category>
-Priority: <priority>
+Classify this IT support request. Return ONLY two json elements, exactly like this:
+{"Category": "<category>","Priority": "<priority>"}
 
 Categories:
 - 'Identity & Access (Okta)'
@@ -54,11 +53,13 @@ IMPORTANT:
 
 Return ONLY valid JSON:
 {
-  "match": "NONE" or "<page id>",
+  "match": "NONE" or the exact id value copied verbatim from one of the candidates below,
   "confidence": 0-100,
   "reason": "<one short sentence>",
   "answer_basis": "<if match != NONE: 3-6 bullet points using • summarizing the fix. If NONE: empty string>"
 }
+
+CRITICAL: The id in "match" must be copied character-for-character from a candidate's ID field. Do not invent or modify IDs.
 
 User request: "$text"
 Detected category: "$category"

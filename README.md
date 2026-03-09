@@ -6,13 +6,14 @@ An AI-powered IT triage Slackbot that automatically categorizes, prioritizes, an
 
 ## What it does
 
-- Listens for messages in `#it-help`
-- Immediately ACKs with "On it..." so users know it's working
-- Triages the request into a category and priority level using Gemini
+- Listens for messages in `#it-help` or @mentions to the `IT Bot` account
+- Quickly ACKs with "On it..." so users know it's working
+- Triages the request into a category and priority level using Gemini flash lite
 - Looks up the most relevant SOP from a bundled Notion cache
+- Sends the content to gemini flash to get the most relevant SOPs
 - Responds in-thread with the category, priority, SOP summary, and a link to the full Notion page
 - Falls back to AI-generated troubleshooting guidance if no SOP matches
-- Escalates to `#it-escalation` for High priority issues or when no SOP is found
+- Escalates to `#it-escalation` for High priority issues or when no SOP is found so an SOP can be created
 - Logs SOP gaps to `#it-escalation` so the team knows what documentation to write
 - Handles thread replies with a three-way vibe check — frustrated users get escalated, grateful users get a quick acknowledgment, neutral replies are ignored
 
@@ -88,13 +89,7 @@ Rather than querying Notion on every request (slow, rate-limited), the bot ships
 
 On each request, the bot does a cheap Notion API call to check the most recent edit time. If it's newer than the cache, it posts a staleness warning to `#it-escalation` so someone knows to rebuild and redeploy.
 
-To rebuild the cache:
-
-```powershell
-./tools/build-cache.ps1
-```
-
-Then redeploy:
+To rebuild the cache and deploy simply run the publish script that will rebuild the cache and rebuild the lambda function:
 
 ```powershell
 ./tools/Publish.ps1
